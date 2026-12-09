@@ -1,137 +1,124 @@
 package com.signage.tv
 
 import android.content.Context
+import android.util.Log
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import org.json.JSONArray
 import java.io.File
-import java.io.FileOutputStream
 import java.security.MessageDigest
-import kotlin.random.Random
+import java.security.SecureRandom
+import java.util.concurrent.TimeUnit
 
-class Storage(private val context: Context, private val client: OkHttpClient) {
+/** Mã thiết bị, cờ "đã duyệt", nội dung đã tải và bản lưu của lịch. */
+class Storage(ctx: Context, client: OkHttpClient) {
+    private val base: File = ctx.filesDir
+    private val media = File(base, "media").apply { mkdirs() }
+    private val idFile = File(base, "uuid.txt")
+    private val approvedFlag = File(base, "approved.flag")
+    private val scheduleCache = File(base, "schedules.json")
+    private val dl = client.newBuilder().readTimeout(60, TimeUnit.SECONDS).callTimeout(0, TimeUnit.SECONDS).build()
 
-    private val prefs = context.getSharedPreferences("signage_prefs", Context.MODE_PRIVATE)
-    private val mediaDir = File(context.filesDir, "media").apply { mkdirs() }
-    private val scheduleFile = File(context.filesDir, "schedules_cache.json")
-
+    /** Dạng XXXX-XXXX, bỏ ký tự dễ nhầm (0/O, 1/I). Sinh một lần rồi lưu file. */
     val deviceId: String by lazy {
-        prefs.getString(KEY_DEVICE_ID, null) ?: generateDeviceCode().also {
-            prefs.edit().putString(KEY_DEVICE_ID, it).apply()
+        val saved = try { idFile.readText().trim() } catch (e: Exception) { "" }
+        if (saved.isNotEmpty()) saved else {
+            val alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+            val rnd = SecureRandom()
+            val code = (1..8).map { alphabet[rnd.nextInt(alphabet.length)] }.joinToString("")
+            val id = "${code.substring(0, 4)}-${code.substring(4)}"
+            idFile.writeText(id)
+            id
         }
     }
 
-    fun isApproved(): Boolean = prefs.getBoolean(KEY_APPROVED, false)
-    fun setApproved(v: Boolean) = prefs.edit().putBoolean(KEY_APPROVED, v).apply()
-
-    fun saveOrgTimezone(tz: String) = prefs.edit().putString(KEY_TIMEZONE, tz).apply()
-    fun loadOrgTimezone(): String = prefs.getString(KEY_TIMEZONE, Config.DEFAULT_TIMEZONE) ?: Config.DEFAULT_TIMEZONE
-
-    fun saveDisplayMode(mode: String) = prefs.edit().putString(KEY_DISPLAY_MODE, mode).apply()
-    fun loadDisplayMode(): String = prefs.getString(KEY_DISPLAY_MODE, Config.DEFAULT_DISPLAY_MODE) ?: Config.DEFAULT_DISPLAY_MODE
-
-    fun saveScheduleCache(raw: String) = runCatching { scheduleFile.writeText(raw) }.let { }
-    fun loadScheduleCache(): String? = runCatching {
-        if (scheduleFile.exists()) scheduleFile.readText() else null
-    }.getOrNull()
-
-    /** Dùng commit() đồng bộ vì tiến trình sắp bị kill khi crash. */
-    fun savePendingCrashErrorSync(err: String) {
-        prefs.edit().putString(KEY_PENDING_CRASH, err).commit()
+    // ---- cờ đã duyệt: có cờ thì mất mạng vẫn phát nội dung đã lưu
+    fun setApproved(on: Boolean) {
+        try { if (on) approvedFlag.createNewFile() else approvedFlag.delete() } catch (_: Exception) {}
     }
+    fun isApproved(): Boolean = approvedFlag.exists()
 
-    fun consumePendingCrashError(): String? {
-        val v = prefs.getString(KEY_PENDING_CRASH, null)
-        if (v != null) prefs.edit().remove(KEY_PENDING_CRASH).apply()
-        return v
-    }
-
-    fun recordCrashAndCheckLoopSync(windowMs: Long, threshold: Int): Boolean {
-        val now = System.currentTimeMillis()
-        val raw = prefs.getString(KEY_CRASH_HISTORY, "[]") ?: "[]"
-        val arr = runCatching { JSONArray(raw) }.getOrNull() ?: JSONArray()
-        val kept = ArrayList<Long>()
-        for (i in 0 until arr.length()) {
-            val t = arr.optLong(i, 0L)
-            if (t in 1..now && now - t <= windowMs) kept.add(t)
-        }
-        kept.add(now)
-        val out = JSONArray()
-        kept.forEach { out.put(it) }
-        prefs.edit().putString(KEY_CRASH_HISTORY, out.toString()).commit()
-        return kept.size >= threshold
-    }
-
-    fun mediaPathFor(url: String, mediaType: String): File {
-        val ext = when (mediaType) {
-            "video" -> ".mp4"
-            "image" -> ".img"
-            else -> ".dat"
-        }
-        val hash = sha256Hex(url).take(24)
-        return File(mediaDir, "$hash$ext")
+    // ---- nội dung
+    fun mediaPathFor(url: String, type: String): File {
+        val md5 = MessageDigest.getInstance("MD5").digest(url.toByteArray())
+            .joinToString("") { "%02x".format(it) }.substring(0, 16)
+        val ext = when (type) { "video" -> ".mp4"; "image" -> ".img"; else -> ".bin" }
+        return File(media, md5 + ext)
     }
 
     fun download(url: String, dest: File): Boolean {
-        val tmp = File(dest.parentFile, "${dest.name}.part")
+        val tmp = File(dest.parentFile, dest.nameWithoutExtension + ".tmp")
         return try {
-            val req = Request.Builder().url(url).build()
-            client.newCall(req).execute().use { r ->
-                if (!r.isSuccessful) {
-                    ErrorReporter.report("DOWNLOAD", "HTTP ${r.code} khi tải ${dest.name}")
-                    return false
-                }
-                val body = r.body ?: return false
-                FileOutputStream(tmp).use { out ->
-                    body.byteStream().use { input ->
-                        val buf = ByteArray(16 * 1024)
-                        while (true) {
-                            val n = input.read(buf)
-                            if (n <= 0) break
-                            out.write(buf, 0, n)
-                        }
-                    }
-                }
-            }
-            if (tmp.length() <= 0L) {
-                tmp.delete()
-                return false
+            dl.newCall(Request.Builder().url(url).build()).execute().use { r ->
+                if (!r.isSuccessful) throw java.io.IOException("HTTP ${r.code}")
+                r.body!!.byteStream().use { input -> tmp.outputStream().use { input.copyTo(it, 1024 * 1024) } }
             }
             if (dest.exists()) dest.delete()
-            tmp.renameTo(dest)
+            if (!tmp.renameTo(dest)) throw java.io.IOException("Không đổi tên được file tạm")
+            Log.i("SIGNAGE", "Đã lưu: ${dest.name}")
+            true
         } catch (e: Exception) {
+            Log.w("SIGNAGE", "Download thất bại: $e")
             tmp.delete()
-            ErrorReporter.report("DOWNLOAD", "${e.javaClass.simpleName}: ${e.message}")
             false
         }
     }
 
+    /** Xóa file cũ / file tạm, chỉ giữ các file còn nằm trong lịch. */
     fun cleanup(keep: Set<File>) {
-        val keepPaths = keep.mapTo(HashSet()) { it.absolutePath }
-        mediaDir.listFiles()?.forEach { f ->
-            if (!f.name.endsWith(".part") && f.absolutePath !in keepPaths) {
-                f.delete()
+        media.listFiles()?.forEach { f -> if (f !in keep) try { f.delete() } catch (_: Exception) {} }
+    }
+
+    // ---- bản lưu của lịch (dùng khi mất mạng)
+    fun saveScheduleCache(raw: String) {
+        try {
+            val tmp = File(base, "schedules.tmp")
+            tmp.writeText(raw)
+            if (scheduleCache.exists()) scheduleCache.delete()
+            tmp.renameTo(scheduleCache)
+        } catch (e: Exception) { Log.w("SIGNAGE", "Không lưu được lịch: $e") }
+    }
+    fun loadScheduleCache(): String? = try { scheduleCache.readText() } catch (e: Exception) { null }
+
+    // ---- quản lý múi giờ & báo lỗi crash
+    private val tzFile = File(base, "timezone.txt")
+    private val crashErrorFile = File(base, "crash_error.txt")
+    private val crashLogFile = File(base, "crash_timestamps.txt")
+
+    fun loadOrgTimezone(): String = try {
+        val s = tzFile.readText().trim()
+        if (s.isNotEmpty()) s else Config.DEFAULT_TIMEZONE
+    } catch (_: Exception) { Config.DEFAULT_TIMEZONE }
+
+    fun saveOrgTimezone(tz: String) {
+        try { tzFile.writeText(tz.trim()) } catch (_: Exception) {}
+    }
+
+    fun savePendingCrashErrorSync(err: String) {
+        try { crashErrorFile.writeText(err) } catch (_: Exception) {}
+    }
+
+    fun consumePendingCrashError(): String? = try {
+        if (crashErrorFile.exists()) {
+            val text = crashErrorFile.readText().trim()
+            crashErrorFile.delete()
+            if (text.isNotEmpty()) text else null
+        } else null
+    } catch (_: Exception) { null }
+
+    fun recordCrashAndCheckLoopSync(windowMs: Long, threshold: Int): Boolean {
+        val now = System.currentTimeMillis()
+        val times = mutableListOf<Long>()
+        try {
+            if (crashLogFile.exists()) {
+                crashLogFile.readLines().forEach { line ->
+                    line.trim().toLongOrNull()?.let { t ->
+                        if (now - t < windowMs) times.add(t)
+                    }
+                }
             }
-        }
-    }
-
-    private fun generateDeviceCode(): String {
-        val chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
-        fun block() = (1..4).map { chars[Random.nextInt(chars.length)] }.joinToString("")
-        return "${block()}-${block()}"
-    }
-
-    private fun sha256Hex(s: String): String {
-        val digest = MessageDigest.getInstance("SHA-256").digest(s.toByteArray())
-        return digest.joinToString("") { "%02x".format(it) }
-    }
-
-    companion object {
-        private const val KEY_DEVICE_ID = "device_id"
-        private const val KEY_APPROVED = "approved"
-        private const val KEY_TIMEZONE = "org_timezone"
-        private const val KEY_DISPLAY_MODE = "display_mode"
-        private const val KEY_PENDING_CRASH = "pending_crash_error"
-        private const val KEY_CRASH_HISTORY = "crash_history"
+            times.add(now)
+            crashLogFile.writeText(times.joinToString("\n"))
+        } catch (_: Exception) {}
+        return times.size >= threshold
     }
 }

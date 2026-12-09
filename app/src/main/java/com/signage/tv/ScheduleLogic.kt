@@ -1,9 +1,6 @@
 package com.signage.tv
 
-/**
- * Chọn lịch đang áp dụng theo giờ server & múi giờ tổ chức (ServerClock).
- * Thứ tự trong danh sách quyết định lịch nào thắng khi trùng khung giờ.
- */
+/** Chọn lịch đang áp dụng. Cùng quy tắc với schedule_logic.py cũ; thứ tự trong danh sách quyết định lịch nào thắng. */
 object ScheduleLogic {
 
     fun toSec(t: String): Int {
@@ -16,7 +13,7 @@ object ScheduleLogic {
 
     private fun inWindow(start: Int, end: Int, now: Int): Boolean = when {
         start < end -> now in start until end
-        start > end -> now >= start || now < end
+        start > end -> now >= start || now < end      // khung giờ qua nửa đêm
         else -> false
     }
 
@@ -24,20 +21,15 @@ object ScheduleLogic {
 
     fun today(): String = ServerClock.todayStr()
 
-    fun pick(
-        list: List<Schedule>,
-        now: Int = nowSec(),
-        today: String = today(),
-    ): Schedule? {
-        // Lưu ý: KHÔNG kiểm tra s.isActive ở đây; isActive chỉ phản ánh có TV nào đang kết nối hay không.
+    fun pick(list: List<Schedule>, now: Int = nowSec(), today: String = today()): Schedule? {
         for (s in list) {
             val st = toSec(s.startTime)
             val en = toSec(s.endTime)
             val sd = s.startDate
             val ed = s.endDate
-            if (sd != null && ed != null) {
+            if (sd != null && ed != null) {                       // ngày đặc biệt
                 if (today >= sd && today <= ed && inWindow(st, en, now)) return s
-                continue
+                continue                                          // ngoài khoảng ngày: bỏ qua
             }
             if (inWindow(st, en, now)) return s
         }

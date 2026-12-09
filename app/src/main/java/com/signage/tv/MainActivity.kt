@@ -2,6 +2,7 @@ package com.signage.tv
 
 import android.annotation.SuppressLint
 import android.graphics.Bitmap
+import android.content.Intent
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Build
@@ -9,6 +10,7 @@ import android.os.Bundle
 import android.os.SystemClock
 import android.provider.Settings
 import android.util.Log
+import android.view.KeyEvent
 import android.view.View
 import android.view.WindowManager
 import android.webkit.JavascriptInterface
@@ -28,30 +30,38 @@ import androidx.lifecycle.lifecycleScope
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
-import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
-import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.OkHttpClient
 import java.io.File
-import kotlin.random.Random
+import java.util.concurrent.TimeUnit
 
-@UnstableApi
+/**
+ * Toàn bộ vòng đời của app, tương đương main.py cũ:
+ *   scheduler  : hỏi quyền -> lấy lịch -> chọn lịch -> chuẩn bị nội dung -> đưa cho runner
+ *   runner     : phát lần lượt các item của playlist rồi lặp lại từ đầu
+ *   heartbeat  : mỗi 60s báo server "còn sống + đang phát gì"
+ *   internet   : hiện biểu tượng mất kết nối
+ *   update     : 5 phút hỏi server có APK mới không; có thì hiện nút "Cập nhật", bấm OK là tải + cài
+ * Mọi biến trạng thái chỉ được đụng từ luồng chính (lifecycleScope); mạng chạy trong Dispatchers.IO.
+ */
 class MainActivity : AppCompatActivity() {
 
     private lateinit var storage: Storage
     private lateinit var net: Net
     private lateinit var api: SupabaseApi
     private lateinit var resolver: Resolver
-    private lateinit var otaUpdater: OtaUpdater
+    private lateinit var updater: Updater
 
     private lateinit var playerView: PlayerView
     private lateinit var imageView: ImageView
@@ -61,24 +71,38 @@ class MainActivity : AppCompatActivity() {
     private lateinit var messageTitle: TextView
     private lateinit var messageSub: TextView
     private lateinit var offlineBadge: TextView
+    private lateinit var updateBanner: TextView
 
     private var player: ExoPlayer? = null
 
+
+    // ---- trạng thái
     private var active: Active? = null
     private var runnerJob: Job? = null
     private var showingMedia = false
-    private var playbackState = "idle"
+    private var playbackState = "idle"            // idle | loading | playing | error
     private var currentMediaId: Long? = null
     private var currentScheduleId: Long? = null
     private var ip: String? = null
-    private var orgDisplayMode: String = Config.DEFAULT_DISPLAY_MODE
-    private var latestOtaRelease: OtaRelease? = null
 
-    @Volatile private var ytSignal: ((String) -> Unit)? = null
+    // ---- cập nhật app (OTA)
+    private enum class UpdateState { NONE, AVAILABLE, DOWNLOADING, INSTALLING, FAILED }
+    private var updateState = UpdateState.NONE
+    private var pendingOta: Ota? = null
+    private val autoTried = HashSet<Long>()           // bản "bắt buộc" chỉ tự tải 1 lần mỗi lần mở app
+
+    // ---- báo cáo
+    private val heartbeatNow = Channel<Unit>(Channel.CONFLATED)   // đánh thức heartbeat ngay khi lịch đổi
+    @Volatile private var pendingError: String? = null            // gửi lên device_status.last_error 1 lần
+
+    @Volatile private var ytSignal: ((String) -> Unit)? = null   // youtube báo "ended" | "error"
     @Volatile private var ytId: String? = null
 
     private fun log(msg: String) = Log.i("SIGNAGE", msg)
 
+    // =====================================================================================
+    // Khởi tạo
+    // =====================================================================================
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -93,29 +117,36 @@ class MainActivity : AppCompatActivity() {
         messageTitle = findViewById(R.id.messageTitle)
         messageSub = findViewById(R.id.messageSub)
         offlineBadge = findViewById(R.id.offlineBadge)
+        updateBanner = findViewById(R.id.updateBanner)
+        updateBanner.setOnClickListener { startUpdate() }      // cảm ứng / chuột; remote dùng nút OK
         setupWebView()
 
-        val app = application as SignageApp
-        storage = app.storage
-        orgDisplayMode = storage.loadDisplayMode()
-        net = Net(app.sharedClient)
-        api = SupabaseApi(app.sharedClient)
+        val app = application as? SignageApp
+        val client = app?.sharedClient ?: OkHttpClient.Builder()
+            .connectTimeout(10, TimeUnit.SECONDS).readTimeout(20, TimeUnit.SECONDS).build()
+        storage = app?.storage ?: Storage(applicationContext, client)
+        net = Net(client)
+        api = SupabaseApi(client, storage)
         resolver = Resolver(storage, net)
-        otaUpdater = OtaUpdater(applicationContext, app.sharedClient, storage.deviceId)
-
-        KeepAliveService.start(applicationContext, bringToFront = false)
-        applyDisplayMode(orgDisplayMode)
+        updater = Updater(applicationContext, client)
+        KeepAliveService.start(this)
+        InstallResultReceiver.listener = { ok, msg ->
+            runOnUiThread {
+                if (ok) setUpdateState(UpdateState.INSTALLING, "✔ Đã cài xong, ứng dụng đang khởi động lại…")
+                else failUpdate(msg)
+            }
+        }
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
-            override fun handleOnBackPressed() { /* app quảng cáo không thoát bằng nút Back */ }
+            override fun handleOnBackPressed() { /* chặn nút Back: app quảng cáo không được thoát */ }
         })
 
-        log("Mã thiết bị: ${storage.deviceId} | v${Config.APP_VERSION}")
+        log("Mã thiết bị: ${storage.deviceId}")
         showConnecting()
         lifecycleScope.launch { internetLoop() }
         lifecycleScope.launch { heartbeatLoop() }
-        lifecycleScope.launch { otaLoop() }
         lifecycleScope.launch { scheduler() }
+        lifecycleScope.launch { updateLoop() }
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -123,7 +154,19 @@ class MainActivity : AppCompatActivity() {
         if (hasFocus) hideSystemBars()
     }
 
+    /** Remote TV: nhấn OK / Enter khi đang có nút cập nhật thì bắt đầu cập nhật. */
+    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        val isOk = keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyCode == KeyEvent.KEYCODE_ENTER ||
+            keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER
+        if (isOk && (updateState == UpdateState.AVAILABLE || updateState == UpdateState.FAILED)) {
+            startUpdate()
+            return true
+        }
+        return super.onKeyDown(keyCode, event)
+    }
+
     override fun onDestroy() {
+        InstallResultReceiver.listener = null
         player?.release()
         player = null
         webView.destroy()
@@ -137,23 +180,9 @@ class MainActivity : AppCompatActivity() {
         c.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
     }
 
-    private fun applyDisplayMode(mode: String?) {
-        val resolved = when (mode?.lowercase()) {
-            "zoom", "crop", "cover" -> "zoom"
-            else -> "fit"
-        }
-        playerView.resizeMode = if (resolved == "zoom") {
-            AspectRatioFrameLayout.RESIZE_MODE_ZOOM
-        } else {
-            AspectRatioFrameLayout.RESIZE_MODE_FIT
-        }
-        imageView.scaleType = if (resolved == "zoom") {
-            ImageView.ScaleType.CENTER_CROP
-        } else {
-            ImageView.ScaleType.FIT_CENTER
-        }
-    }
-
+    // =====================================================================================
+    // Màn hình
+    // =====================================================================================
     private fun showView(v: View) {
         playerView.visibility = if (v === playerView) View.VISIBLE else View.GONE
         imageView.visibility = if (v === imageView) View.VISIBLE else View.GONE
@@ -176,7 +205,9 @@ class MainActivity : AppCompatActivity() {
         ytSignal = null
     }
 
+    /** Không còn phát gì (chờ duyệt / bị khóa / không có lịch). */
     private fun resetPlayback() {
+        if (showingMedia || currentScheduleId != null) heartbeatNow.trySend(Unit)   // báo ngay: TV không còn dùng lịch
         runnerJob?.cancel()
         runnerJob = null
         stopPlayback()
@@ -191,52 +222,47 @@ class MainActivity : AppCompatActivity() {
 
     private fun showLocked() {
         resetPlayback()
-        val overlayHint = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && !Settings.canDrawOverlays(this)) {
-            "\nLưu ý: Bật quyền 'Hiển thị trên ứng dụng khác' để tự mở khi bật nguồn."
-        } else ""
         showMessage(
             "Thiết bị chưa được cấp quyền.\nVui lòng liên hệ quản trị viên để kích hoạt.",
-            "Mã thiết bị: ${storage.deviceId}$overlayHint",
-            false,
+            "Mã thiết bị: ${storage.deviceId}", false,
         )
     }
 
-    private fun showIdle(msg: String) {
-        resetPlayback()
-        showMessage(msg, "Mã thiết bị: ${storage.deviceId}", false)
-    }
+    private fun showIdle(msg: String) { resetPlayback(); showMessage(msg, "Mã thiết bị: ${storage.deviceId}", false) }
 
+    /** Không có gì để phát và không lấy được: chờ có mạng. KHÔNG reset playlist. */
     private fun showWaiting(msg: String?) = showMessage(
         "Chưa có nội dung. Vui lòng kết nối Internet.\nỨng dụng sẽ tự thử lại.",
-        if (msg != null) "Chi tiết lỗi: $msg" else "",
-        false,
+        if (msg != null) "Chi tiết lỗi: $msg" else "", false,
     )
 
+    // =====================================================================================
+    // Vòng PHÁT: chạy lần lượt các item của playlist, hết thì lặp lại từ đầu
+    // =====================================================================================
     private suspend fun runner(act: Active) {
         while (true) {
-            if (act.items.none { it.ready }) { delay(500); continue }
+            if (act.items.none { it.ready }) { delay(500); continue }      // chưa tải xong gì: chờ
             val t0 = SystemClock.elapsedRealtime()
-            val single = act.items.size == 1
+            val single = act.items.size == 1          // chỉ lặp trong player khi playlist TRÊN SERVER chỉ có 1 item
             for (item in act.items) {
-                if (!item.ready) continue
+                if (!item.ready) continue             // item chưa tải xong thì bỏ qua lượt này, lượt sau có thể đã sẵn sàng
                 try {
-                    playItem(item, single || item.forever)
+                    playItem(item, single||item.forever)
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    ErrorReporter.report("PLAYBACK", "${item.title}: ${e.message}")
+                    log("Lỗi khi phát ${item.title}: $e")
                     delay(1000)
                 }
             }
-            if (SystemClock.elapsedRealtime() - t0 < 1000) delay(1000)
+            if (SystemClock.elapsedRealtime() - t0 < 1000) delay(1000)      // chống quay vòng quá nhanh khi mọi item lỗi
         }
     }
 
     private suspend fun playItem(item: Item, single: Boolean) {
         log("Phát [${item.position}] ${item.mediaType}: ${item.title.ifEmpty { item.url }}")
         currentMediaId = item.mediaId
-        showingMedia = true
-        applyDisplayMode(item.resizeMode ?: orgDisplayMode)
+        if (!showingMedia) { showingMedia = true; heartbeatNow.trySend(Unit) }   // bắt đầu phát: báo ngay lịch đang dùng
         when (item.mediaType) {
             "video" -> playVideo(item, single)
             "image" -> playImage(item, single)
@@ -246,7 +272,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun limitMs(item: Item): Long {
         val sec = when (item.mediaType) {
-            "video", "youtube" -> item.durationSec ?: Config.MAX_WAIT_SEC
+            "video" -> item.durationSec ?: Config.MAX_WAIT_SEC
+            "youtube" -> item.durationSec ?: Config.MAX_WAIT_SEC
             else -> item.durationSec ?: Config.DEFAULT_IMAGE_SEC
         }
         return (sec * 1000).toLong()
@@ -265,6 +292,7 @@ class MainActivity : AppCompatActivity() {
         return p
     }
 
+    // ---------------------------------------------------------------- VIDEO (ExoPlayer)
     private suspend fun playVideo(item: Item, single: Boolean) {
         val path = item.path
         if (!item.stream && (path == null || !path.exists())) { item.ready = false; return }
@@ -283,7 +311,8 @@ class MainActivity : AppCompatActivity() {
                     if (isPlaying) { playbackState = "playing"; attempts = 0 }
                 }
                 override fun onPlayerError(error: PlaybackException) {
-                    ErrorReporter.report("EXOPLAYER", "${error.errorCodeName}: ${error.message}")
+                    log("Video lỗi: ${error.errorCodeName} - ${error.message}")
+                    pendingError = "Video lỗi: ${error.errorCodeName}"
                     playbackState = "error"
                     done.complete("error")
                 }
@@ -298,38 +327,35 @@ class MainActivity : AppCompatActivity() {
                 playbackState = "loading"
 
                 val result = if (single) done.await() else withTimeoutOrNull(limitMs(item)) { done.await() }
-                if (result == "ended" || result == null) return
+                if (result == "ended") return                              // hết video -> item kế
+                if (result == null) { log("Hết thời gian chờ, qua item kế"); return }
             } finally {
                 p.removeListener(listener)
-                p.stop()
+                p.stop()                                                   // rời item: dừng hẳn, không để chạy ngầm
             }
 
+            // ---- tới đây là lỗi
             attempts++
             if (item.stream) {
-                waitForNetwork()
+                waitForNetwork()                                           // stream chết do mất mạng: chờ có mạng rồi nạp lại
             } else {
-                ErrorReporter.report("VIDEO_LOCAL", "File hỏng, xóa để tải lại: ${item.title}")
-                item.ready = false
-                path?.delete()
+                log("File local hỏng, xóa để tải lại")
+                item.ready = false; path?.delete()
                 return
             }
             if (attempts >= Config.MAX_RETRIES_BEFORE_SKIP) {
-                if (!single) return
+                if (!single) { log("Lỗi liên tiếp, bỏ qua item này"); return }
                 attempts = 0
             }
             delay(Config.STREAM_RETRY_WAIT_MS)
         }
     }
 
+    // ---------------------------------------------------------------- ẢNH
     private suspend fun playImage(item: Item, single: Boolean) {
         val f = item.path
         val bmp = if (f != null && f.exists()) withContext(Dispatchers.IO) { decodeScaled(f) } else null
-        if (bmp == null) {
-            ErrorReporter.report("IMAGE", "Không giải mã được ảnh: ${item.title}")
-            item.ready = false
-            f?.delete()
-            return
-        }
+        if (bmp == null) { log("Không đọc được ảnh, đánh dấu tải lại"); item.ready = false; f?.delete(); return }
         imageView.setImageBitmap(bmp)
         showView(imageView)
         playbackState = "playing"
@@ -344,12 +370,10 @@ class MainActivity : AppCompatActivity() {
         return BitmapFactory.decodeFile(f.path, BitmapFactory.Options().apply { inSampleSize = s })
     }
 
+    // ---------------------------------------------------------------- YOUTUBE (WebView + trang trung gian)
     private suspend fun playYoutube(item: Item, single: Boolean) {
         val id = youtubeId(item.url)
-        if (id == null) {
-            ErrorReporter.report("YOUTUBE", "URL không hợp lệ: ${item.url}")
-            return
-        }
+        if (id == null) { log("URL YouTube không hợp lệ: ${item.url}"); return }
 
         try {
             while (true) {
@@ -358,23 +382,23 @@ class MainActivity : AppCompatActivity() {
                 ytSignal = { tag -> done.complete(tag) }
                 playbackState = "loading"
                 showView(webView)
-                val mode = (item.resizeMode ?: orgDisplayMode).lowercase()
-                val loopParam = if (single || item.durationSec != null) "&loop=1" else ""
-                webView.loadUrl("${Config.YT_PAGE}?v=$id&mode=$mode$loopParam")
+                webView.loadUrl("${Config.YT_PAGE}?v=$id" + if (single || item.durationSec != null) "&loop=1" else "")
 
                 val result = if (single) done.await() else withTimeoutOrNull(limitMs(item)) { done.await() }
                 ytSignal = null
 
-                if (!single) return
+                if (!single) {
+                    log("YouTube xong: ${result ?: "hết giờ"}")
+                    return                          // hết / lỗi / hết giờ đều qua item kế, KHÔNG nạp lại mãi
+                }
                 if (result == "error") {
-                    ErrorReporter.report("YOUTUBE", "Lỗi phát YouTube id=$id")
                     waitForNetwork()
-                    delay(Config.STREAM_RETRY_WAIT_MS)
+                    delay(Config.STREAM_RETRY_WAIT_MS)  // chỉ có mỗi nó: thử lại sau một lúc
                 }
             }
         } finally {
             ytSignal = null
-            webView.loadUrl("about:blank")
+            webView.loadUrl("about:blank")          // rời item: tắt trang, không để YouTube chạy ngầm
         }
     }
 
@@ -387,18 +411,19 @@ class MainActivity : AppCompatActivity() {
         fun signal(tag: String) { ytSignal?.invoke(tag) }
     }
 
-    @SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
+    @SuppressLint("SetJavaScriptEnabled")
     private fun setupWebView() {
         webView.setBackgroundColor(0xFF000000.toInt())
         webView.isFocusable = false
-        webView.setOnTouchListener { _, _ -> true }
+        webView.setOnTouchListener { _, _ -> true }             // không cho chạm / rê vào giao diện YouTube
         webView.settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = true
-            mediaPlaybackRequiresUserGesture = false
+            mediaPlaybackRequiresUserGesture = false            // cho tự phát (video đã mute)
         }
         webView.addJavascriptInterface(YtBridge(), "Android")
         webView.webViewClient = object : WebViewClient() {
+            // trang index.html đổi #hash: "#ended-..." = hết video, "#error-..." = lỗi
             override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
                 val id = ytId ?: return
                 if (url == null || !url.contains("v=$id")) return
@@ -410,13 +435,16 @@ class MainActivity : AppCompatActivity() {
             }
             override fun onReceivedError(view: WebView?, request: WebResourceRequest?, error: WebResourceError?) {
                 if (request != null && request.isForMainFrame) {
-                    ErrorReporter.report("WEBVIEW", "${error?.description}")
+                    log("WebView lỗi tải trang: ${error?.description}")
                     ytSignal?.invoke("error")
                 }
             }
         }
     }
 
+    // =====================================================================================
+    // Vòng nền: internet / heartbeat
+    // =====================================================================================
     private suspend fun internetLoop() {
         var fails = 0
         while (true) {
@@ -427,6 +455,10 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    /**
+     * Mỗi 60s (hoặc ngay khi lịch đổi) báo server: TV còn sống + đang phát gì + lịch nào.
+     * Server dựa vào đây để bật schedule.is_active = true khi có ÍT NHẤT MỘT TV online đang dùng lịch đó.
+     */
     private suspend fun heartbeatLoop() {
         while (true) {
             try {
@@ -434,47 +466,116 @@ class MainActivity : AppCompatActivity() {
                 val media = if (showingMedia) currentMediaId else null
                 val sched = if (showingMedia) currentScheduleId else null
                 val state = playbackState
-                val lastErr = ErrorReporter.current()
+                val err = pendingError ?: ErrorReporter.current()
                 withContext(Dispatchers.IO) {
-                    api.heartbeat(
-                        deviceId = storage.deviceId,
-                        ip = ip,
-                        mediaId = media,
-                        scheduleId = sched,
-                        playbackState = state,
-                        appVersion = Config.APP_VERSION,
-                        lastError = lastErr,
-                    )
+                    api.heartbeat(storage.deviceId, ip, media, sched, state, updater.versionLabel, err)
                 }
+                if (pendingError == err) pendingError = null      // gửi được rồi mới xóa
+                if (ErrorReporter.current() == err) ErrorReporter.clearIfHealthy()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 log("Heartbeat lỗi: $e")
             }
-            delay(Config.HEARTBEAT_INTERVAL_MS)
+            withTimeoutOrNull(Config.HEARTBEAT_INTERVAL_MS) { heartbeatNow.receive() }   // hết giờ HOẶC bị đánh thức
         }
     }
 
-    private suspend fun otaLoop() {
-        delay(15_000L)
+    // =====================================================================================
+    // Cập nhật app từ xa (OTA)
+    // =====================================================================================
+    private fun setUpdateState(s: UpdateState, text: String? = null) {
+        updateState = s
+        if (s == UpdateState.NONE) { updateBanner.visibility = View.GONE; return }
+        updateBanner.text = text ?: ""
+        updateBanner.visibility = View.VISIBLE
+    }
+
+    private fun failUpdate(msg: String) {
+        log("Cập nhật lỗi: $msg")
+        pendingError = "OTA: $msg"
+        setUpdateState(UpdateState.FAILED, "⚠ Cập nhật lỗi: $msg\nNhấn OK để thử lại")
+    }
+
+    private fun availableText(o: Ota) = "⬆ Có bản cập nhật ${o.versionName}\nNhấn OK để cập nhật"
+
+    /** Định kỳ hỏi server. Có bản mới hơn bản đang chạy thì hiện nút; KHÔNG tự cài (trừ bản mandatory thì tự tải). */
+    private suspend fun updateLoop() {
+        withContext(Dispatchers.IO) { updater.cleanup() }
+        delay(5_000)                                              // để app lên hình trước
         while (true) {
+            if (updateState == UpdateState.NONE || updateState == UpdateState.AVAILABLE) {
+                try {
+                    val ota = withContext(Dispatchers.IO) { api.getLatestOta(storage.deviceId) }
+                    if (ota != null && updater.isNewer(ota)) {
+                        pendingOta = ota
+                        setUpdateState(UpdateState.AVAILABLE, availableText(ota))
+                        if (ota.mandatory && autoTried.add(ota.versionCode)) startUpdate()
+                    } else {
+                        pendingOta = null
+                        setUpdateState(UpdateState.NONE)
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    log("Kiểm tra bản cập nhật lỗi: $e")
+                }
+            }
+            delay(Config.UPDATE_CHECK_INTERVAL_MS)
+        }
+    }
+
+    /** Tải -> kiểm tra -> cài. Người dùng chỉ cần nhấn nút này (và "Cài đặt" trên hộp thoại hệ thống). */
+    private fun startUpdate() {
+        val ota = pendingOta ?: return
+        if (updateState == UpdateState.DOWNLOADING || updateState == UpdateState.INSTALLING) return
+
+        // Android 8+: app phải được bật "Cài ứng dụng không rõ nguồn gốc" (chỉ làm một lần trên mỗi máy).
+        if (Build.VERSION.SDK_INT >= 26 && !packageManager.canRequestPackageInstalls()) {
+            setUpdateState(UpdateState.FAILED,
+                "⚠ Cần cấp quyền cài đặt: bật \"Cho phép từ nguồn này\" cho ứng dụng,\nrồi quay lại và nhấn OK để cập nhật")
             try {
-                otaUpdater.checkAndApplyIfNeeded(latestOtaRelease)
+                startActivity(
+                    Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName"))
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                )
+            } catch (e: Exception) { log("Không mở được màn hình cấp quyền: $e") }
+            return
+        }
+
+        setUpdateState(UpdateState.DOWNLOADING, "⬇ Đang tải bản ${ota.versionName}… 0%")
+        lifecycleScope.launch {
+            try {
+                val apk = withContext(Dispatchers.IO) {
+                    updater.download(ota) { pct ->
+                        runOnUiThread {
+                            if (updateState == UpdateState.DOWNLOADING)
+                                updateBanner.text = "⬇ Đang tải bản ${ota.versionName}… $pct%"
+                        }
+                    }
+                }
+                setUpdateState(UpdateState.INSTALLING, "Đang cài đặt…\nNếu máy hỏi, hãy chọn Cài đặt / Install")
+                withContext(Dispatchers.IO) { updater.install(apk) }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                ErrorReporter.report("OTA", "${e.message}")
+                failUpdate(e.message ?: e.javaClass.simpleName)
             }
-            delay(Config.OTA_CHECK_INTERVAL_MS)
         }
     }
 
+    // =====================================================================================
+    // Cổng duyệt
+    // =====================================================================================
     private var registered = false
 
+    /** "allow" | "denied" (server nói chưa duyệt) | "waiting" (không hỏi được và chưa từng được duyệt). */
     private suspend fun checkAccess(): String {
         var status = withContext(Dispatchers.IO) { api.getStatus(storage.deviceId) }
+
         if (status == "approved") { storage.setApproved(true); return "allow" }
-        if (status == "missing") {
+
+        if (status == "missing") {                  // server chưa biết TV này -> tự xin phép
             if (!registered) {
                 try {
                     withContext(Dispatchers.IO) { api.registerDevice(storage.deviceId) }
@@ -482,19 +583,32 @@ class MainActivity : AppCompatActivity() {
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    ErrorReporter.report("REGISTER", "${e.message}")
+                    log("register_device lỗi: $e")
                 }
             }
             status = "pending"
         }
         if (status == "pending") { storage.setApproved(false); return "denied" }
+
         return if (storage.isApproved()) "allow" else "waiting"
+    }
+
+    // =====================================================================================
+    // Scheduler: định kỳ lấy lịch, chọn lịch, chuẩn bị nội dung, đưa cho runner
+    //  - Lấy lịch lỗi (mất mạng)  -> dùng bản lịch lưu lần cuối, nội dung đã tải vẫn phát được
+    //  - Playlist không đổi       -> không đụng tới người đang xem (không giật hình)
+    // =====================================================================================
+    /** Đổi lịch đang dùng; nếu TV đang phát thì báo server ngay (không chờ 60s) để is_active cập nhật kịp. */
+    private fun setSchedule(id: Long?) {
+        if (currentScheduleId == id) return
+        currentScheduleId = id
+        if (showingMedia) heartbeatNow.trySend(Unit)
     }
 
     private fun startActive(a: Active, scheduleId: Long) {
         runnerJob?.cancel()
         active = a
-        currentScheduleId = scheduleId
+        setSchedule(scheduleId)
         runnerJob = lifecycleScope.launch { runner(a) }
     }
 
@@ -515,20 +629,6 @@ class MainActivity : AppCompatActivity() {
             gateShown = null
 
             try {
-                val runtimeCfg = withContext(Dispatchers.IO) { api.getRuntimeConfig(storage.deviceId) }
-                if (runtimeCfg != null) {
-                    runtimeCfg.timezone?.let {
-                        ServerClock.setTimezone(it)
-                        storage.saveOrgTimezone(it)
-                    }
-                    runtimeCfg.displayMode?.let {
-                        orgDisplayMode = it
-                        storage.saveDisplayMode(it)
-                        applyDisplayMode(it)
-                    }
-                    latestOtaRelease = runtimeCfg.ota
-                }
-
                 var schedules: List<Schedule>
                 var fromServer = false
                 try {
@@ -540,14 +640,12 @@ class MainActivity : AppCompatActivity() {
                     throw e
                 } catch (e: Exception) {
                     lastError = "${e.javaClass.simpleName}: ${e.message}"
-                    ErrorReporter.report("SCHEDULE_FETCH", lastError)
+                    log("Không lấy được lịch: $lastError")
                     val cached = storage.loadScheduleCache()?.let { runCatching { Schedules.parse(it) }.getOrNull() }
-                    schedules = cached ?: throw e
+                    schedules = cached ?: throw e            // chưa có bản lưu thì đành báo lỗi
                 }
 
-                if (!ServerClock.isClockReliable()) {
-                    showWaiting("Đang chờ đồng bộ giờ chuẩn từ server...")
-                } else if (schedules.isEmpty()) {
+                if (schedules.isEmpty()) {
                     if (fromServer) showIdle("Nhóm thiết bị này chưa có lịch phát.")
                 } else {
                     val sched = ScheduleLogic.pick(schedules)
@@ -557,14 +655,14 @@ class MainActivity : AppCompatActivity() {
                         val new = Active(sched.scheduleId, sched.playlistId, sched.items)
                         val cur = active
                         if (cur != null && cur.signature == new.signature) {
-                            currentScheduleId = sched.scheduleId
-                            resolver.resolveAll(cur.items, isColdStart = false)
+                            setSchedule(sched.scheduleId)                 // cùng nội dung: không đụng player
+                            resolver.resolveAll(cur.items)                // chỉ thử lại phần tử tải hỏng
                         } else if (cur == null) {
-                            showConnecting()
-                            startActive(new, sched.scheduleId)
-                            resolver.resolveAll(new.items, isColdStart = true)
+                            showConnecting()                              // chưa phát gì: vòng xoay
+                            startActive(new, sched.scheduleId)            // runner bắt đầu ngay khi có item đầu sẵn sàng
+                            resolver.resolveAll(new.items)
                         } else {
-                            resolver.resolveAll(new.items, isColdStart = false)
+                            resolver.resolveAll(new.items)                // nội dung cũ vẫn phát trong lúc tải
                             startActive(new, sched.scheduleId)
                         }
                         storage.cleanup(resolver.allMediaPaths(schedules))
@@ -574,7 +672,7 @@ class MainActivity : AppCompatActivity() {
                 throw e
             } catch (e: Exception) {
                 lastError = "${e.javaClass.simpleName}: ${e.message}"
-                ErrorReporter.report("SCHEDULER", lastError)
+                log("Không thể cập nhật: $lastError")
             }
 
             val a = active
@@ -582,8 +680,7 @@ class MainActivity : AppCompatActivity() {
                 if (lastError != null || a != null) showWaiting(lastError ?: "Chưa tải được nội dung")
             }
 
-            val pollJitter = Random.nextLong(-Config.POLL_JITTER_MAX_MS, Config.POLL_JITTER_MAX_MS + 1)
-            delay((Config.CHECK_INTERVAL_MS + pollJitter).coerceAtLeast(10_000L))
+            delay(Config.CHECK_INTERVAL_MS)
         }
     }
 }

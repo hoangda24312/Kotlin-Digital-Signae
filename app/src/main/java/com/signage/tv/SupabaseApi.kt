@@ -10,10 +10,10 @@ import org.json.JSONObject
 import java.io.IOException
 
 /**
- * Gọi RPC Supabase (PostgREST). Mọi hàm đều BLOCKING (gọi trong Dispatchers.IO).
- * Tự động đọc header "Date" từ mọi phản hồi HTTP để cập nhật ServerClock.
+ * Gọi 6 hàm RPC Supabase (PostgREST), giống Database.py cũ. Mọi hàm là BLOCKING:
+ * phải gọi trong withContext(Dispatchers.IO). TV không đọc thẳng bảng nào.
  */
-class SupabaseApi(private val client: OkHttpClient) {
+class SupabaseApi(private val client: OkHttpClient, private val storage: Storage? = null) {
 
     private val json = "application/json".toMediaType()
 
@@ -25,13 +25,14 @@ class SupabaseApi(private val client: OkHttpClient) {
             .post(body.toString().toRequestBody(json))
             .build()
         client.newCall(req).execute().use { r ->
-            ServerClock.syncFromHttpDate(r.header("Date"))
+            r.header("Date")?.let { ServerClock.syncFromHttpDate(it) }
             val s = r.body?.string() ?: ""
             if (!r.isSuccessful) throw IOException("HTTP ${r.code}: $s")
             return s
         }
     }
 
+    /** "approved" | "pending" | "missing" (server trả lời nhưng chưa có TV) | null (không hỏi được). */
     fun getStatus(deviceId: String): String? = try {
         val body = rpc("get_device_status", JSONObject().put("p_device_id", deviceId)).trim()
         when {
@@ -56,31 +57,13 @@ class SupabaseApi(private val client: OkHttpClient) {
         rpc("register_device", JSONObject().put("p_device_id", deviceId))
     }
 
+    /** JSON thô của TOÀN BỘ lịch của nhóm. Lỗi mạng / Supabase được NÉM RA để scheduler dùng bản lưu. */
     fun getSchedulesRaw(deviceId: String): String =
         rpc("get_device_schedules", JSONObject().put("p_device_id", deviceId))
 
-    /**
-     * Lấy cấu hình runtime theo tổ chức/thiết bị (timezone, display_mode, server_time_ms, OTA).
-     * Nếu server chưa chạy SQL migration mới thì bắt lỗi êm ái và trả về null (tương thích ngược).
-     */
-    fun getRuntimeConfig(deviceId: String): RuntimeConfig? = try {
-        val raw = rpc("get_device_runtime_config", JSONObject().put("p_device_id", deviceId))
-        Schedules.parseRuntimeConfig(raw)?.also { cfg ->
-            cfg.serverTimeMs?.let { ServerClock.syncFromServerMs(it) }
-        }
-    } catch (e: Exception) {
-        Log.w("SIGNAGE", "get_device_runtime_config chưa sẵn sàng hoặc lỗi: ${e.message}")
-        null
-    }
-
     fun heartbeat(
-        deviceId: String,
-        ip: String?,
-        mediaId: Long?,
-        scheduleId: Long?,
-        playbackState: String?,
-        appVersion: String?,
-        lastError: String?,
+        deviceId: String, ip: String?, mediaId: Long?, scheduleId: Long?,
+        playbackState: String?, appVersion: String?, lastError: String? = null,
     ) {
         val b = JSONObject()
             .put("p_device_id", deviceId)
@@ -89,7 +72,30 @@ class SupabaseApi(private val client: OkHttpClient) {
             .put("p_schedule_id", scheduleId ?: JSONObject.NULL)
             .put("p_playback_state", playbackState ?: JSONObject.NULL)
             .put("p_app_version", appVersion ?: JSONObject.NULL)
-            .put("p_last_error", lastError ?: JSONObject.NULL)
+        // Chỉ gửi khi có lỗi: server chưa chạy migration mới vẫn nhận heartbeat bình thường.
+        if (lastError != null) b.put("p_last_error", lastError)
         rpc("device_heartbeat", b)
+    }
+
+    /** Bản APK mới nhất đang active, hoặc null nếu chưa có. Lỗi mạng / server được NÉM RA. */
+    fun getLatestOta(deviceId: String): Ota? {
+        val raw = rpc("get_device_runtime_config", JSONObject().put("p_device_id", deviceId))
+        val cfg = JSONObject(raw)
+        if (!cfg.isNull("timezone")) {
+            val tz = cfg.optString("timezone", "")
+            if (tz.isNotEmpty()) {
+                ServerClock.setTimezone(tz)
+                storage?.saveOrgTimezone(tz)
+            }
+        }
+        if (cfg.isNull("ota")) return null
+        val o = cfg.getJSONObject("ota")
+        return Ota(
+            versionCode = o.getLong("version_code"),
+            versionName = o.optString("version_name", o.getLong("version_code").toString()),
+            apkUrl = o.getString("apk_url"),
+            sha256 = o.getString("sha256"),
+            mandatory = o.optBoolean("mandatory", false),
+        )
     }
 }
