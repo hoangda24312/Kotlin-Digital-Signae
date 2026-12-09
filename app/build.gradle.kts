@@ -18,8 +18,8 @@ android {
         applicationId = "com.sieukhung.signagetv"
         minSdk = 23
         targetSdk = 34
-        versionCode = 3
-        versionName = "2.0.1"
+        versionCode = 4
+        versionName = "2.0.2"
         buildConfigField("String", "SUPABASE_URL", "\"${localProps.getProperty("SUPABASE_URL", "")}\"")
         buildConfigField("String", "SUPABASE_KEY", "\"${localProps.getProperty("API_KEY", "")}\"")
     }
