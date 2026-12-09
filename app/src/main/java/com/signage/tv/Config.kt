@@ -18,7 +18,7 @@ object Config {
     const val MUTED = true                 // quảng cáo: tắt tiếng
 
     /** Trang trung gian phát YouTube (file web/index.html đã host). */
-    const val YT_PAGE = "https://hoangda24312.github.io/Digital-Signae/"
+    const val YT_PAGE = "https://hoangda24312.github.io/Kotlin-Digital-Signae/web/"
 
     val SUPABASE_URL: String = BuildConfig.SUPABASE_URL.trimEnd('/')
     val SUPABASE_KEY: String = BuildConfig.SUPABASE_KEY

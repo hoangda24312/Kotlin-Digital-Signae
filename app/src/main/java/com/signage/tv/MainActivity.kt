@@ -43,6 +43,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
+import java.util.Calendar
 import java.io.File
 import java.util.concurrent.TimeUnit
 
@@ -499,7 +500,13 @@ class MainActivity : AppCompatActivity() {
 
     private fun availableText(o: Ota) = "⬆ Có bản cập nhật ${o.versionName}\nNhấn OK để cập nhật"
 
-    /** Định kỳ hỏi server. Có bản mới hơn bản đang chạy thì hiện nút; KHÔNG tự cài (trừ bản mandatory thì tự tải). */
+    private fun shouldAutoUpdate(ota: Ota): Boolean {
+        if (ota.mandatory) return true
+        val hour = ServerClock.orgCalendar().get(Calendar.HOUR_OF_DAY)
+        return hour in 1..5 // 1h00 - 5h59 sáng: tự động cập nhật đêm không ngắt quãng ban ngày
+    }
+
+    /** Định kỳ hỏi server. Có bản mới hơn bản đang chạy thì hiện nút; KHÔNG tự cài (trừ bản mandatory hoặc khung giờ đêm thì tự tải). */
     private suspend fun updateLoop() {
         withContext(Dispatchers.IO) { updater.cleanup() }
         delay(5_000)                                              // để app lên hình trước
@@ -510,7 +517,7 @@ class MainActivity : AppCompatActivity() {
                     if (ota != null && updater.isNewer(ota)) {
                         pendingOta = ota
                         setUpdateState(UpdateState.AVAILABLE, availableText(ota))
-                        if (ota.mandatory && autoTried.add(ota.versionCode)) startUpdate()
+                        if (shouldAutoUpdate(ota) && autoTried.add(ota.versionCode)) startUpdate()
                     } else {
                         pendingOta = null
                         setUpdateState(UpdateState.NONE)
